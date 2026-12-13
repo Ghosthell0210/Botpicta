@@ -20,7 +20,7 @@
     "MTPROTO_TCP_POOL_SIZE": "6",
     "MAX_PREFETCH_LOOKAHEAD": "1"
   },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg unzip tar && sudo rm -rf /var/lib/apt/lists/* && mkdir -p data/bot_state data/scratch && npm install && npm run build",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg unzip tar && sudo rm -rf /var/lib/apt/lists/* && mkdir -p data/bot_state data/scratch && npm install --include=dev && npm run build",
   "postAttachCommand": "echo '\\n=== PictaBot listo en GitHub Codespaces ===\\n1) Primera vez (asistente .env): npm start\\n2) Ejecutar en segundo plano:   npm run start:bg\\n3) Estado / Logs / Detener:     npm run status:bg | npm run logs:bg | npm run stop:bg\\n4) Verifica que el puerto 3000 este en visibilidad Public para el Webhook.\\n'",
   "customizations": {
     "vscode": {
