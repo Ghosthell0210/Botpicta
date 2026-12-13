@@ -13,6 +13,7 @@ import fs3 from "fs";
 import path3 from "path";
 import http from "http";
 import https from "https";
+import net from "net";
 import dns from "dns";
 import crypto from "crypto";
 import zlib from "zlib";
@@ -9934,6 +9935,146 @@ function clearUnconfirmedGhostMinioKey(job) {
   }
   return false;
 }
+var PICTA_S3_NODE_COOLDOWN_MS = 3 * 60 * 1e3;
+var pictaS3NodeCooldownUntil = /* @__PURE__ */ new Map();
+function isIpv4Address(host) {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(String(host || "").trim());
+}
+function isPictaS3NodeInCooldown(host, nowMs = Date.now()) {
+  const key = String(host || "").trim();
+  const until = pictaS3NodeCooldownUntil.get(key) || 0;
+  if (!until) return false;
+  if (nowMs >= until) {
+    pictaS3NodeCooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+function markPictaS3NodeUnhealthy(host, _reason) {
+  const key = String(host || "").trim();
+  if (!isIpv4Address(key)) return;
+  pictaS3NodeCooldownUntil.set(key, Date.now() + PICTA_S3_NODE_COOLDOWN_MS);
+}
+function clearPictaS3NodeCooldown(host) {
+  const key = String(host || "").trim();
+  if (key) pictaS3NodeCooldownUntil.delete(key);
+}
+function probeTcpConnect(host, port, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    let settled = false;
+    const sock = net.createConnection({ host, port });
+    const finish = (ok, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.destroy();
+      } catch {}
+      resolve({ host, ok, rttMs: Date.now() - startedAt, error });
+    };
+    const timer = setTimeout(() => {
+      finish(false, `Timeout TCP tras ${Math.round(timeoutMs / 1e3)}s`);
+    }, timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("error", (err) => finish(false, err?.code || err?.message || "TCP_ERROR"));
+  });
+}
+async function selectBestPictaS3Host(hostname, port, resolvedIps, failedInJob) {
+  const uniqueIps = Array.from(new Set((resolvedIps || []).filter((ip) => isIpv4Address(ip))));
+  if (uniqueIps.length === 0) {
+    return { targetConnectHost: hostname, allProbedFailed: false, failedHosts: [] };
+  }
+  let pool = uniqueIps.filter((ip) => !failedInJob.has(ip) && !isPictaS3NodeInCooldown(ip));
+  if (pool.length === 0) {
+    pool = uniqueIps.filter((ip) => !failedInJob.has(ip));
+  }
+  if (pool.length === 0) {
+    pool = uniqueIps;
+  }
+  const runProbeBatch = async (ipsToProbe) => {
+    if (ipsToProbe.length === 0) return { winner: null, failedHosts: [] };
+    if (ipsToProbe.length === 1) {
+      const res = await probeTcpConnect(ipsToProbe[0], port, 5e3);
+      return res.ok ? { winner: res.host, failedHosts: [] } : { winner: null, failedHosts: [res.host] };
+    }
+    return await new Promise((resolve) => {
+      let remaining = ipsToProbe.length;
+      let resolved = false;
+      const failedHosts = [];
+      const activeSockets = [];
+      for (const ip of ipsToProbe) {
+        let done = false;
+        const sock = net.createConnection({ host: ip, port });
+        activeSockets.push(sock);
+        const timer = setTimeout(() => {
+          onResult(false, "ETIMEDOUT");
+        }, 5e3);
+        const onResult = (ok, _err) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try {
+            sock.destroy();
+          } catch {}
+          if (resolved) return;
+          if (ok) {
+            resolved = true;
+            for (const other of activeSockets) {
+              if (other !== sock) {
+                try {
+                  other.destroy();
+                } catch {}
+              }
+            }
+            resolve({ winner: ip, failedHosts });
+            return;
+          }
+          failedHosts.push(ip);
+          remaining--;
+          if (remaining <= 0) {
+            resolved = true;
+            resolve({ winner: null, failedHosts });
+          }
+        };
+        sock.once("connect", () => onResult(true));
+        sock.once("error", (err) => onResult(false, err?.code || err?.message));
+      }
+    });
+  };
+  const primaryBatch = await runProbeBatch(pool);
+  for (const badIp of primaryBatch.failedHosts) {
+    markPictaS3NodeUnhealthy(badIp, "TCP probe failed");
+    failedInJob.add(badIp);
+  }
+  if (primaryBatch.winner) {
+    return {
+      targetConnectHost: primaryBatch.winner,
+      allProbedFailed: false,
+      failedHosts: primaryBatch.failedHosts
+    };
+  }
+  const fallbackPool = uniqueIps.filter((ip) => !pool.includes(ip));
+  if (fallbackPool.length > 0) {
+    const secondaryBatch = await runProbeBatch(fallbackPool);
+    for (const badIp of secondaryBatch.failedHosts) {
+      markPictaS3NodeUnhealthy(badIp, "TCP fallback probe failed");
+      failedInJob.add(badIp);
+    }
+    if (secondaryBatch.winner) {
+      return {
+        targetConnectHost: secondaryBatch.winner,
+        allProbedFailed: false,
+        failedHosts: [...primaryBatch.failedHosts, ...secondaryBatch.failedHosts]
+      };
+    }
+  }
+  return {
+    targetConnectHost: pool[0] || uniqueIps[0],
+    allProbedFailed: true,
+    failedHosts: uniqueIps
+  };
+}
 async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
   const isMaster = isMasterAdminChat(job.telegramChatId);
   const userContext = getEffectivePictaContext(job.telegramChatId);
@@ -9978,7 +10119,9 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
       throw new Error("Archivo local no encontrado en disco scratch para subir a S3 Picta.");
     }
     let cachedS3Ipv4List = [];
+    const failedIpsThisJob = /* @__PURE__ */ new Set();
     for (let attempt = 1; attempt <= maxS3Attempts; attempt++) {
+      let lastTargetConnectHost = "";
       try {
         const minioCredRes = await fetchPictaWithRetry(
           "https://api.picta.cu/v2/publicacion/devolver_url_minio/",
@@ -10039,7 +10182,8 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
         job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
         saveJobsToDisk();
         const parsedS3Url = new URL2(s3Endpoint);
-        if (cachedS3Ipv4List.length === 0) {
+        const s3Port = Number(parsedS3Url.port) || (parsedS3Url.protocol === "https:" ? 443 : 80);
+        if (cachedS3Ipv4List.length === 0 || attempt > 1) {
           try {
             const resolvedIps = await dns.promises.resolve4(parsedS3Url.hostname);
             if (Array.isArray(resolvedIps) && resolvedIps.length > 0) {
@@ -10048,8 +10192,20 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
           } catch {
           }
         }
-        const targetConnectHost = cachedS3Ipv4List.length > 0 ? cachedS3Ipv4List[(attempt - 1) % cachedS3Ipv4List.length] : parsedS3Url.hostname;
-        const targetIpHint = cachedS3Ipv4List.length > 0 ? `${targetConnectHost}` : parsedS3Url.hostname;
+        const selection = await selectBestPictaS3Host(
+          parsedS3Url.hostname,
+          s3Port,
+          cachedS3Ipv4List,
+          failedIpsThisJob
+        );
+        const targetConnectHost = selection.targetConnectHost;
+        lastTargetConnectHost = targetConnectHost;
+        const targetIpHint = isIpv4Address(targetConnectHost) ? `${targetConnectHost}` : parsedS3Url.hostname;
+        if (selection.allProbedFailed) {
+          throw new Error(
+            `Timeout TCP tras 5s conectando con ${parsedS3Url.hostname} (${cachedS3Ipv4List.join(", ") || targetIpHint}) en 0%`
+          );
+        }
         await editTelegramStatusMessage(
           job.telegramChatId,
           statusMsgId,
@@ -10097,7 +10253,7 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
           prologueStr += `Content-Disposition: form-data; name="${k}"${crlf}${crlf}`;
           prologueStr += `${v}${crlf}`;
         }
-        const safeFileName = path3.basename(job.fileName).replace(/"/g, "");
+        const safeFileName = path3.basename(job.fileName).replace(/[\r\n"]/g, "");
         prologueStr += `--${boundary}${crlf}`;
         prologueStr += `Content-Disposition: form-data; name="file"; filename="${safeFileName}"${crlf}`;
         prologueStr += `Content-Type: ${job.mimeType || "video/mp4"}${crlf}${crlf}`;
@@ -10182,6 +10338,7 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
                 const bodyText = Buffer.concat(chunks).toString("utf-8");
                 job.pictaResponseCode = res.statusCode || 0;
                 if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                  clearPictaS3NodeCooldown(targetConnectHost);
                   job.uploadedBytes = fileSize;
                   finalMinioKey = candidateMinioKey;
                   job.minioKey = candidateMinioKey;
@@ -10190,9 +10347,14 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
                   saveJobsToDisk();
                   succeedOnce();
                 } else {
+                  const xmlCode = bodyText.match(/<Code>([^<]+)<\/Code>/i)?.[1]?.trim() || "";
+                  const xmlMsg = bodyText.match(/<Message>([^<]+)<\/Message>/i)?.[1]?.trim() || "";
+                  const parsedBodyErr = xmlCode || xmlMsg
+                    ? `${xmlCode ? `[${xmlCode}] ` : ""}${xmlMsg}`.trim()
+                    : bodyText.replace(/<\?xml[^?]*\?>/gi, "").replace(/\s+/g, " ").trim().slice(0, 220) || res.statusMessage;
                   failOnce(
                     new Error(
-                      `Error S3 MinIO HTTP ${res.statusCode}: ${bodyText.slice(0, 220) || res.statusMessage}`
+                      `Error S3 MinIO HTTP ${res.statusCode} (${targetIpHint}): ${parsedBodyErr}`
                     )
                   );
                 }
@@ -10256,30 +10418,37 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
             }
             const idleMs = nowMs - lastWriteProgressAt;
             const pctNow = fileSize > 0 ? Math.min(100, Math.round(job.uploadedBytes / fileSize * 100)) : 0;
-            if (!tlsReady && nowMs - attemptStartMs > 25e3) {
+            if (!socketConnected && nowMs - attemptStartMs > 10e3) {
+              const tcpErr = new Error(
+                `Timeout TCP tras 10s conectando con ${parsedS3Url.hostname} (${targetIpHint}) en 0%`
+              );
+              failOnce(tcpErr);
+              return;
+            }
+            if (!tlsReady && nowMs - attemptStartMs > 22e3) {
               const hsErr = new Error(
-                `Timeout ${socketConnected ? "TLS" : "TCP"} tras 25s conectando con videos.picta.cu (${targetIpHint}) en 0%`
+                `Timeout ${socketConnected ? "TLS" : "TCP"} tras 22s conectando con ${parsedS3Url.hostname} (${targetIpHint}) en 0%`
               );
               failOnce(hsErr);
               return;
             }
             if (!allBytesSentToSocket && job.uploadedBytes === 0 && idleMs > 45e3) {
               const stallZeroErr = new Error(
-                `Conexi\xF3n S3 estancada 45s sin respuesta de videos.picta.cu (${targetIpHint}) en 0% (0 B / ${formatBytes(fileSize)}, socket=${sockWrittenNow} B)`
+                `Conexi\xF3n S3 estancada 45s sin respuesta de ${parsedS3Url.hostname} (${targetIpHint}) en 0% (0 B / ${formatBytes(fileSize)}, socket=${sockWrittenNow} B)`
               );
               failOnce(stallZeroErr);
-            } else if (!allBytesSentToSocket && idleMs > 9e4) {
+            } else if (!allBytesSentToSocket && idleMs > 55e3) {
               const stallErr = new Error(
-                `Conexi\xF3n S3 estancada 90s sin respuesta de videos.picta.cu (${targetIpHint}) en ${pctNow}% (${formatBytes(job.uploadedBytes)} / ${formatBytes(fileSize)})`
+                `Conexi\xF3n S3 estancada 55s sin respuesta de ${parsedS3Url.hostname} (${targetIpHint}) en ${pctNow}% (${formatBytes(job.uploadedBytes)} / ${formatBytes(fileSize)})`
               );
               failOnce(stallErr);
             } else if (allBytesSentToSocket && idleMs > 3e5) {
               const ackErr = new Error(
-                `Timeout esperando confirmaci\xF3n HTTP de videos.picta.cu (${targetIpHint}) tras enviar 100% (${formatBytes(fileSize)})`
+                `Timeout esperando confirmaci\xF3n HTTP de ${parsedS3Url.hostname} (${targetIpHint}) tras enviar 100% (${formatBytes(fileSize)})`
               );
               failOnce(ackErr);
             }
-          }, 4e3);
+          }, 2e3);
           const waitForSocketTlsReady = () => new Promise((resReady) => {
             if (settled || req.destroyed || tlsReady) {
               resReady();
@@ -10422,8 +10591,23 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
         if (errMsg.includes("SUBIDA_CANCELADA_POR_USUARIO") || errMsg.includes("QUOTA_") || cancelledJobIds.has(job.id)) {
           throw s3Err instanceof Error ? s3Err : new Error(errMsg);
         }
+        if (
+          lastTargetConnectHost &&
+          isIpv4Address(lastTargetConnectHost) &&
+          /Timeout\s+(TCP|TLS)|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EPIPE|HTTP 50[0234]|RequestTimeout|ServiceUnavailable|SlowDown|estancada/i.test(errMsg)
+        ) {
+          failedIpsThisJob.add(lastTargetConnectHost);
+          markPictaS3NodeUnhealthy(lastTargetConnectHost, errMsg);
+        }
         if (attempt < maxS3Attempts) {
-          const backoffSec = attempt <= 2 ? attempt * 5 : Math.min(35, attempt * 8);
+          const hasHealthyAlternateIp = cachedS3Ipv4List.some(
+            (ip) => !failedIpsThisJob.has(ip) && !isPictaS3NodeInCooldown(ip)
+          );
+          const backoffSec = hasHealthyAlternateIp
+            ? 2
+            : attempt <= 2
+              ? attempt * 5
+              : Math.min(35, attempt * 8);
           addLiveLog(
             "picta",
             "warn",
