@@ -6435,11 +6435,22 @@ async function executeGitPullAndRestart(chatId, messageId, restartOnly = false) 
         void 0,
         true
       );
-      await execFileAsync("npm", ["install", "--no-audit", "--no-fund"], {
+      await execFileAsync("npm", ["install", "--include=dev", "--no-audit", "--no-fund"], {
         cwd: process.cwd(),
         timeout: 12e4,
         maxBuffer: 4 * 1024 * 1024
       });
+    }
+    if (changedFiles.some((f) => f === "server.ts" || f === "package.json")) {
+      try {
+        await execFileAsync("npm", ["run", "build"], {
+          cwd: process.cwd(),
+          timeout: 6e4,
+          maxBuffer: 4 * 1024 * 1024
+        });
+      } catch (buildErr) {
+        addLiveLog("system", "warn", `Aviso al recompilar tras git pull (usará tsx en vivo): ${buildErr instanceof Error ? buildErr.message : String(buildErr)}`);
+      }
     }
     let appliedCommits = beforeInfo.aheadCommits;
     if (appliedCommits.length === 0) {
@@ -25611,26 +25622,71 @@ async function initTelegramListener() {
         pollingActive = false;
         externalCloudRunWebhookActive = false;
         const webhookSecret = resolveEffectiveWebhookSecret();
-        try {
-          await callTelegramBotApi("setWebhook", {
-            url: targetUrl,
-            allowed_updates: ["message", "edited_message", "channel_post", "callback_query"],
-            drop_pending_updates: false,
-            ...(webhookSecret ? { secret_token: webhookSecret } : {})
-          });
-          webhookRegistered = true;
-          botConfig.webhookUrl = targetUrl;
-          lastWebhookError = null;
-          addLiveLog("telegram", "success", `Webhook HTTPS registrado en: ${targetUrl}`);
-        } catch (hookErr) {
-          const hookMsg = hookErr instanceof Error ? hookErr.message : String(hookErr);
-          lastWebhookError = hookMsg;
-          webhookRegistered = false;
-          const hint = isRunningInCodespaces()
-            ? " Verifica que el puerto 3000 esté en visibilidad 'Public' en la pestaña Ports de Codespaces."
-            : "";
-          addLiveLog("telegram", "warn", `No se pudo registrar Webhook (${hookMsg}).${hint} Activando polling temporal de respaldo.`);
-          void startPollingBridge();
+        let codespacesPortBlocked = false;
+        if (isRunningInCodespaces() && baseWebhookDomain === getCodespacesPublicUrl()) {
+          const probePublicHealth = async () => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 5e3);
+            try {
+              const r = await fetch(`${baseWebhookDomain}/api/health`, { method: "GET", redirect: "manual", signal: ctrl.signal });
+              return r.status;
+            } catch {
+              return 0;
+            } finally {
+              clearTimeout(timer);
+            }
+          };
+          let probeStatus = await probePublicHealth();
+          if (probeStatus === 302 || probeStatus === 401 || probeStatus === 403) {
+            const csName = String(process.env.CODESPACE_NAME || "").trim();
+            if (csName) {
+              try {
+                await execFileAsync("gh", ["codespace", "ports", "visibility", `${PORT}:public`, "-c", csName], { timeout: 1e4 });
+                await new Promise((r) => setTimeout(r, 1200));
+                probeStatus = await probePublicHealth();
+              } catch {
+              }
+            }
+          }
+          if (probeStatus === 302 || probeStatus === 401 || probeStatus === 403) {
+            codespacesPortBlocked = true;
+            lastWebhookError = `Puerto ${PORT} en Codespaces sigue en Private (HTTP ${probeStatus}).`;
+            webhookRegistered = false;
+            if (currentHookUrl) {
+              await callTelegramBotApi("deleteWebhook", { drop_pending_updates: false }).catch(() => {});
+            }
+            addLiveLog("telegram", "warn", `Puerto ${PORT} en Codespaces está en Private (HTTP ${probeStatus}). Activando polling temporal hasta cambiar el puerto a Public.`);
+            void startPollingBridge();
+            if (/^-?\d+$/.test(MASTER_ADMIN_CHAT_ID)) {
+              void sendTelegramStatusMessage(
+                MASTER_ADMIN_CHAT_ID,
+                `⚠️ <b>Puerto ${PORT} en Codespaces está en Private</b>\nTelegram no puede entregar el Webhook mientras siga privado (HTTP ${probeStatus}).\n\n👉 En Codespaces ve a la pestaña <b>Ports</b> → clic derecho en el puerto <b>${PORT}</b> → <b>Port Visibility → Public</b> (y luego reinicia con <code>npm run restart:bg</code>).\n<i>Mientras tanto, el bot quedó operando en modo polling de respaldo.</i>`
+              ).catch(() => {});
+            }
+          }
+        }
+        if (!codespacesPortBlocked) {
+          try {
+            await callTelegramBotApi("setWebhook", {
+              url: targetUrl,
+              allowed_updates: ["message", "edited_message", "channel_post", "callback_query"],
+              drop_pending_updates: false,
+              ...(webhookSecret ? { secret_token: webhookSecret } : {})
+            });
+            webhookRegistered = true;
+            botConfig.webhookUrl = targetUrl;
+            lastWebhookError = null;
+            addLiveLog("telegram", "success", `Webhook HTTPS registrado en: ${targetUrl}`);
+          } catch (hookErr) {
+            const hookMsg = hookErr instanceof Error ? hookErr.message : String(hookErr);
+            lastWebhookError = hookMsg;
+            webhookRegistered = false;
+            const hint = isRunningInCodespaces()
+              ? " Verifica que el puerto 3000 esté en visibilidad 'Public' en la pestaña Ports de Codespaces."
+              : "";
+            addLiveLog("telegram", "warn", `No se pudo registrar Webhook (${hookMsg}).${hint} Activando polling temporal de respaldo.`);
+            void startPollingBridge();
+          }
         }
       } else {
         if (currentHookUrl) {
