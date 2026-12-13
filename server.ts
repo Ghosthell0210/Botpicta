@@ -3204,6 +3204,7 @@ var IGNORED_REQUEST_COMMENTS_FILE = path3.join(STATE_DIR, "ignored_comment_reque
 var ERROR_SENTINEL_FILE = path3.join(STATE_DIR, "error_sentinel.json");
 var PENDING_UPDATE_NOTICE_FILE = path3.join(STATE_DIR, "pending_update_notice.json");
 var PICTA_RESTART_EXIT_CODE = 42;
+var PICTA_PORT_IN_USE_EXIT_CODE = 43;
 function resolveMasterAdminChatIdFromEnv() {
   const explicit = String(process.env.MASTER_ADMIN_CHAT_ID || "").trim();
   if (explicit) return explicit;
@@ -26475,7 +26476,9 @@ async function startServer() {
       memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024))
     });
   });
-  const httpServer = app.listen(PORT, "0.0.0.0", () => {
+  let portBindRetryUsed = false;
+  const httpServer = http.createServer(app);
+  const onHttpListening = () => {
     const bootDiskStats = getScratchDiskStats(TMP_UPLOAD_DIR);
     console.log(
       `PictaBot Cloud Run Server listening on http://0.0.0.0:${PORT} (Scratch: ${TMP_UPLOAD_DIR}, Tipo: ${bootDiskStats.storageType}, Libre: ${formatBytes(bootDiskStats.freeBytes)}/${formatBytes(bootDiskStats.totalBytes)})`
@@ -26628,7 +26631,28 @@ async function startServer() {
       }
     });
     }
+  };
+  httpServer.on("error", (err) => {
+    if (err && err.code === "EADDRINUSE") {
+      if (!portBindRetryUsed) {
+        portBindRetryUsed = true;
+        console.warn(`[HTTP] Puerto ${PORT} ocupado temporalmente. Reintentando en 1.5s...`);
+        setTimeout(() => {
+          try {
+            httpServer.listen(PORT, "0.0.0.0", onHttpListening);
+          } catch {
+            process.exit(PICTA_PORT_IN_USE_EXIT_CODE);
+          }
+        }, 1500);
+        return;
+      }
+      console.error(`[HTTP] Puerto ${PORT} ya est\xE1 en uso por otra instancia activa. Cerrando duplicado limpiamente.`);
+      process.exit(PICTA_PORT_IN_USE_EXIT_CODE);
+      return;
+    }
+    console.error("[HTTP] Error en servidor HTTP:", err instanceof Error ? err.message : String(err));
   });
+  httpServer.listen(PORT, "0.0.0.0", onHttpListening);
   activeHttpServerRef = httpServer;
   httpServer.keepAliveTimeout = 65e3;
   httpServer.headersTimeout = 66e3;
@@ -26736,6 +26760,11 @@ function runSupervisedWorkerLoop() {
         }, 400);
         return;
       }
+      if (code === PICTA_PORT_IN_USE_EXIT_CODE) {
+        console.error(`[Supervisor] El puerto ${PORT} ya est\xE1 ocupado por otra instancia. Deteniendo supervisor duplicado.`);
+        process.exit(1);
+        return;
+      }
       if (code === 0 && !signal) {
         process.exit(0);
         return;
@@ -26762,6 +26791,9 @@ function runSupervisedWorkerLoop() {
   const forwardSignal = (sig) => {
     stopping = true;
     if (activeChild && !activeChild.killed) {
+      activeChild.once("exit", () => {
+        process.exit(0);
+      });
       try {
         activeChild.kill(sig);
       } catch {

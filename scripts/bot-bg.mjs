@@ -6,7 +6,7 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, execFileSync } from 'child_process';
 import dotenv from 'dotenv';
 
 const rootDir = process.cwd();
@@ -95,10 +95,43 @@ async function fetchLocalHealth() {
   }
 }
 
+function findWorkspaceBotPids() {
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    const pids = [];
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const p = Number(m[1]);
+      const args = m[2];
+      if (!p || p === process.pid) continue;
+      if (args.includes('bot-bg.mjs')) continue;
+      if (
+        args.includes(path.join(rootDir, 'index.js')) ||
+        args.includes(path.join(rootDir, 'server.ts')) ||
+        args.includes(path.join(rootDir, 'dist', 'server.js'))
+      ) {
+        pids.push(p);
+      }
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
 async function startBackground() {
   const existingPid = readRunningPid();
   if (existingPid) {
     console.log(`[PictaBot] Ya está ejecutándose en segundo plano (PID ${existingPid}).`);
+    await showStatus();
+    return;
+  }
+
+  const existingHealth = await fetchLocalHealth();
+  if (existingHealth) {
+    console.log(`[PictaBot] Ya hay una instancia activa escuchando en el puerto ${port}.`);
+    console.log('[PictaBot] Usa "npm run restart:bg" para reiniciarla o "npm run stop:bg" para detenerla.');
     await showStatus();
     return;
   }
@@ -131,13 +164,13 @@ async function startBackground() {
   fs.writeFileSync(pidFile, `${child.pid}\n`, { encoding: 'utf8', mode: 0o600 });
   child.unref();
 
-  await new Promise((r) => setTimeout(r, 1500));
+  await new Promise((r) => setTimeout(r, 2000));
   if (!isPidAlive(child.pid)) {
     try {
       fs.rmSync(pidFile, { force: true });
     } catch {
     }
-    console.error(`[PictaBot] El proceso se detuvo al iniciar. Revisa los logs: npm run logs:bg`);
+    console.error('[PictaBot] El proceso se detuvo al iniciar. Revisa los logs: npm run logs:bg');
     process.exit(1);
   }
 
@@ -148,39 +181,46 @@ async function startBackground() {
     console.log(`[PictaBot] Webhook HTTPS: ${hookUrl}`);
     console.log('[PictaBot] Recuerda: el puerto 3000 en Codespaces debe tener visibilidad "Public".');
   }
-  await new Promise((r) => setTimeout(r, 1500));
+  await new Promise((r) => setTimeout(r, 1200));
   await showStatus();
 }
 
 async function stopBackground() {
   const pid = readRunningPid();
-  if (!pid) {
+  const orphanPids = findWorkspaceBotPids();
+  const targets = Array.from(new Set([...(pid ? [pid] : []), ...orphanPids]));
+
+  if (targets.length === 0) {
     console.log('[PictaBot] No hay ningún proceso activo en segundo plano.');
     return;
   }
 
-  console.log(`[PictaBot] Deteniendo proceso (PID ${pid})...`);
-  try {
-    process.kill(-pid, 'SIGTERM');
-  } catch {
+  console.log(`[PictaBot] Deteniendo proceso(s) (${targets.join(', ')})...`);
+  for (const t of targets) {
     try {
-      process.kill(pid, 'SIGTERM');
+      process.kill(-t, 'SIGTERM');
     } catch {
+      try {
+        process.kill(t, 'SIGTERM');
+      } catch {
+      }
     }
   }
 
-  const deadline = Date.now() + 6000;
-  while (Date.now() < deadline && isPidAlive(pid)) {
+  const deadline = Date.now() + 6500;
+  while (Date.now() < deadline && targets.some((t) => isPidAlive(t))) {
     await new Promise((r) => setTimeout(r, 250));
   }
 
-  if (isPidAlive(pid)) {
-    try {
-      process.kill(-pid, 'SIGKILL');
-    } catch {
+  for (const t of targets) {
+    if (isPidAlive(t)) {
       try {
-        process.kill(pid, 'SIGKILL');
+        process.kill(-t, 'SIGKILL');
       } catch {
+        try {
+          process.kill(t, 'SIGKILL');
+        } catch {
+        }
       }
     }
   }
