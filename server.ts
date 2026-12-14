@@ -10106,7 +10106,7 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
   }
   saveJobsToDisk();
   const fileSize = filePath && fs3.existsSync(filePath) ? fs3.statSync(filePath).size : job.diskVerifiedBytes || job.expectedBytes;
-  const maxS3Attempts = 6;
+  const maxS3Attempts = 8;
   let finalMinioKey = job.minioKey || "";
   if (finalMinioKey) {
     addLiveLog(
@@ -10237,21 +10237,13 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
           "x-amz-date",
           "x-amz-signature"
         ];
-        const emittedKeys = /* @__PURE__ */ new Set();
         let prologueStr = "";
         for (const k of orderedS3Keys) {
           if (s3Fields[k] !== void 0) {
-            emittedKeys.add(k);
             prologueStr += `--${boundary}${crlf}`;
             prologueStr += `Content-Disposition: form-data; name="${k}"${crlf}${crlf}`;
             prologueStr += `${s3Fields[k]}${crlf}`;
           }
-        }
-        for (const [k, v] of Object.entries(s3Fields)) {
-          if (emittedKeys.has(k) || v === void 0 || v === null) continue;
-          prologueStr += `--${boundary}${crlf}`;
-          prologueStr += `Content-Disposition: form-data; name="${k}"${crlf}${crlf}`;
-          prologueStr += `${v}${crlf}`;
         }
         const safeFileName = path3.basename(job.fileName).replace(/[\r\n"]/g, "");
         prologueStr += `--${boundary}${crlf}`;
@@ -10276,13 +10268,6 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
           let tlsReady = !isHttps;
           let lastObservedSockBytesWritten = 0;
           let readStream = null;
-          let resolveReadyWaiters: Array<() => void> = [];
-          const notifyReady = () => {
-            if (resolveReadyWaiters.length === 0) return;
-            const list = resolveReadyWaiters;
-            resolveReadyWaiters = [];
-            for (const fn of list) fn();
-          };
           const cleanupWatchdog = () => {
             if (stallTimer) {
               clearInterval(stallTimer);
@@ -10293,7 +10278,6 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
             if (settled) return;
             settled = true;
             cleanupWatchdog();
-            notifyReady();
             try {
               if (readStream && !readStream.destroyed) readStream.destroy();
             } catch {}
@@ -10306,7 +10290,6 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
             if (settled) return;
             settled = true;
             cleanupWatchdog();
-            notifyReady();
             resolve();
           };
 
@@ -10316,14 +10299,12 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
             port: parsedS3Url.port || (isHttps ? 443 : 80),
             path: parsedS3Url.pathname + parsedS3Url.search,
             method: "POST",
-            agent: false,
             family: 4,
             ...(isHttps ? { servername: parsedS3Url.hostname } : {}),
             headers: {
-              Host: parsedS3Url.host,
+              ...(targetConnectHost !== parsedS3Url.hostname ? { Host: parsedS3Url.host } : {}),
               "Content-Type": `multipart/form-data; boundary=${boundary}`,
               "Content-Length": totalContentLength,
-              Connection: "close",
               Origin: "https://admin.picta.cu",
               Referer: "https://admin.picta.cu/",
             },
@@ -10335,6 +10316,7 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
               const chunks: Buffer[] = [];
               res.on("data", (d) => chunks.push(Buffer.from(d)));
               res.on("end", () => {
+                if (settled) return;
                 const bodyText = Buffer.concat(chunks).toString("utf-8");
                 job.pictaResponseCode = res.statusCode || 0;
                 if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
@@ -10371,39 +10353,33 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
               lastWriteProgressAt = Date.now();
               if (!isHttps) {
                 tlsReady = true;
-                notifyReady();
               }
             };
             const onSecureConnect = () => {
               socketConnected = true;
               tlsReady = true;
               lastWriteProgressAt = Date.now();
-              notifyReady();
             };
             if (!sock.connecting) {
               socketConnected = true;
               if (!isHttps || (sock as any).authorized === true) {
                 tlsReady = true;
-                notifyReady();
               }
             }
             sock.once("connect", onConnect);
             if (isHttps) {
               sock.once("secureConnect", onSecureConnect);
             }
-            sock.once("close", notifyReady);
-            sock.once("error", notifyReady);
           });
-          req.setTimeout(3e5, () => {
+          req.setTimeout(6e5, () => {
             const pctNow = fileSize > 0 ? Math.min(100, Math.round(job.uploadedBytes / fileSize * 100)) : 0;
             const err = new Error(
               allBytesSentToSocket ? `Timeout esperando respuesta final de videos.picta.cu (${targetIpHint}) tras enviar 100% (${formatBytes(fileSize)})` : `Timeout de socket en videos.picta.cu (${targetIpHint}) en ${pctNow}% (${formatBytes(job.uploadedBytes)} / ${formatBytes(fileSize)})`
             );
             failOnce(err);
           });
-          const streamChunkBytes = Math.min(S3_UPLOAD_HIGH_WATER_MARK_BYTES, 64 * 1024);
           readStream = fs3.createReadStream(filePath, {
-            highWaterMark: streamChunkBytes
+            highWaterMark: S3_UPLOAD_HIGH_WATER_MARK_BYTES
           });
           stallTimer = setInterval(() => {
             if (settled) {
@@ -10442,27 +10418,19 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
                 `Conexi\xF3n S3 estancada 55s sin respuesta de ${parsedS3Url.hostname} (${targetIpHint}) en ${pctNow}% (${formatBytes(job.uploadedBytes)} / ${formatBytes(fileSize)})`
               );
               failOnce(stallErr);
-            } else if (allBytesSentToSocket && idleMs > 3e5) {
+            } else if (allBytesSentToSocket && idleMs > 6e5) {
               const ackErr = new Error(
                 `Timeout esperando confirmaci\xF3n HTTP de ${parsedS3Url.hostname} (${targetIpHint}) tras enviar 100% (${formatBytes(fileSize)})`
               );
               failOnce(ackErr);
             }
           }, 2e3);
-          const waitForSocketTlsReady = () => new Promise((resReady) => {
-            if (settled || req.destroyed || tlsReady) {
-              resReady();
-              return;
-            }
-            resolveReadyWaiters.push(resReady);
-          });
-          const waitForDrainOrSettled = () => new Promise((resDrain) => {
-            if (settled || req.destroyed || !req.writableNeedDrain && (!activeSock || !activeSock.writableNeedDrain)) {
+          const waitForDrainOrSettled = () => new Promise<void>((resDrain) => {
+            if (settled || req.destroyed || !req.writableNeedDrain) {
               resDrain();
               return;
             }
             let finishedWait = false;
-            const sockRef = activeSock;
             const done = () => {
               if (finishedWait) return;
               finishedWait = true;
@@ -10470,32 +10438,16 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
               req.off("close", done);
               req.off("error", done);
               req.off("finish", done);
-              if (sockRef) {
-                sockRef.off("drain", onDrain);
-                sockRef.off("close", done);
-                sockRef.off("error", done);
-              }
-              clearInterval(pollDrain);
               resDrain();
             };
             const onDrain = () => {
               lastWriteProgressAt = Date.now();
               done();
             };
-            const pollDrain = setInterval(() => {
-              if (settled || req.destroyed || !req.writableNeedDrain && (!sockRef || !sockRef.writableNeedDrain)) {
-                done();
-              }
-            }, 500);
             req.once("drain", onDrain);
             req.once("close", done);
             req.once("error", done);
             req.once("finish", done);
-            if (sockRef) {
-              sockRef.once("drain", onDrain);
-              sockRef.once("close", done);
-              sockRef.once("error", done);
-            }
           });
           req.on("error", (err) => {
             const detail = err?.message || err?.code || (Array.isArray(err?.errors) ? err.errors.map((e) => e?.message || e?.code).join(", ") : "Conexi\xF3n reiniciada por videos.picta.cu");
@@ -10506,7 +10458,6 @@ async function uploadFullVerifiedFileToPicta(job, filePath, statusMsgId) {
           });
           void (async () => {
             try {
-              await waitForSocketTlsReady();
               if (settled) return;
               lastWriteProgressAt = Date.now();
               if (!req.write(prologueBuf)) {
